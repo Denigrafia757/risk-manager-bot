@@ -35,6 +35,7 @@ function diaryKeyboard() {
     [{ text: "📈 График баланса", callback_data: "diary:chart:balance" }, { text: "📊 График P/L", callback_data: "diary:chart:pnl" }],
     [{ text: "🔗 Bybit", callback_data: "diary:bybit" }],
     [{ text: "📥 Скачать CSV", callback_data: "diary:csv" }],
+    [{ text: "♻️ Начать новый дневник", callback_data: "diary:reset" }],
     [{ text: "⬅️ К калькулятору", callback_data: "diary:back" }]
   ] };
 }
@@ -1272,6 +1273,31 @@ async function handleCallback(env, query) {
   if (data === "diary:balance") {
     await saveDiaryState(env, chatId, { step: "startBalance" });
     return editMessage(env, chatId, messageId, "<b>💰 Стартовый баланс</b>\n\nВведи баланс, с которым ты начал вести дневник. Например: <code>50</code> или <code>125.50</code>\n\nЭта сумма станет первой точкой графика баланса.", diaryPromptKeyboard());
+  }
+
+  if (data === "diary:reset") {
+    const counts = await env.DB.prepare("SELECT COUNT(*) AS n FROM trades WHERE chat_id=? AND COALESCE(UPPER(status),'CLOSED')<>'OPEN'").bind(String(chatId)).first();
+    const open = await env.DB.prepare("SELECT COUNT(*) AS n FROM trades WHERE chat_id=? AND UPPER(status)='OPEN'").bind(String(chatId)).first();
+    const closedCount = Number(counts?.n || 0);
+    const openCount = Number(open?.n || 0);
+    return editMessage(env, chatId, messageId,
+      `<b>♻️ Начать новый торговый дневник?</b>\n\nБудут удалены старые закрытые сделки: <b>${closedCount}</b>.\nОткрытые позиции: <b>${openCount}</b> — останутся, чтобы не потерять контроль над действующими позициями.\n\nСтарая статистика и графики по закрытым сделкам обнулятся. После подтверждения бот попросит ввести новый стартовый депозит.\n\nПодключение Bybit сохранится.`,
+      { inline_keyboard: [[{ text: "♻️ Да, начать заново", callback_data: "diary:reset:confirm" }], [{ text: "↩️ Отмена", callback_data: "diary:menu" }]] }
+    );
+  }
+
+  if (data === "diary:reset:confirm") {
+    await ensureDiary(env);
+    await env.DB.prepare("DELETE FROM trades WHERE chat_id=? AND COALESCE(UPPER(status),'CLOSED')<>'OPEN'").bind(String(chatId)).run();
+    // Do not import older closed Bybit history into the fresh diary on the next sync.
+    await ensureBybit(env).catch(() => {});
+    await env.DB.prepare("UPDATE bybit_sync SET last_ms=? WHERE chat_id=?").bind(Date.now(), String(chatId)).run().catch(() => {});
+    await saveDiarySettings(env, chatId, { startBalance: 0 });
+    await saveDiaryState(env, chatId, { step: "startBalance" });
+    return editMessage(env, chatId, messageId,
+      "<b>✅ История закрытых сделок обнулена.</b>\n\nОткрытые позиции и подключение Bybit сохранены.\n\nТеперь введи <b>новый стартовый депозит</b> в USDT. Например: <code>500</code> или <code>1250.50</code>.\n\nС него начнутся новая статистика и графики.",
+      diaryPromptKeyboard()
+    );
   }
 
   if (data === "diary:bybit") {
