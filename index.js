@@ -365,8 +365,11 @@ async function bybitStatus(env, chatId) {
 }
 
 async function syncBybitOpenPositions(env, chatId) {
+  // Reconciliation is performed only after Bybit returns a successful positions response.
+  // This prevents deleting local records when the API is unavailable or the request fails.
   const result = await bybitGet(env, chatId, "/v5/position/list", { category:"linear", settleCoin:"USDT", limit:200 });
   const list = Array.isArray(result.list) ? result.list : [];
+  const liveKeys = new Set();
   let opened = 0;
   for (const x of list) {
     const size = Math.abs(Number(x.size || 0));
@@ -374,6 +377,7 @@ async function syncBybitOpenPositions(env, chatId) {
     const symbol = String(x.symbol || "").toUpperCase();
     const direction = x.side === "Sell" ? "SHORT" : "LONG";
     const key = `${symbol}:${direction}`;
+    liveKeys.add(key);
     const entry = Number(x.avgPrice || x.entryPrice || 0);
     const leverage = Number(x.leverage || 0) || null;
     const volume = Number(x.positionValue || 0) || (entry * size);
@@ -393,7 +397,20 @@ async function syncBybitOpenPositions(env, chatId) {
       opened++;
     }
   }
-  return { opened };
+
+  // Remove only phantom OPEN records imported from Bybit. Manual trades and closed history stay untouched.
+  const localOpen = await env.DB.prepare("SELECT id,symbol,direction,bybit_position_key FROM trades WHERE chat_id=? AND status='OPEN' AND source='bybit'")
+    .bind(String(chatId)).all();
+  let removed = 0;
+  for (const row of (localOpen.results || [])) {
+    const key = row.bybit_position_key || `${String(row.symbol || "").toUpperCase()}:${String(row.direction || "").toUpperCase()}`;
+    if (!liveKeys.has(key)) {
+      await env.DB.prepare("DELETE FROM trades WHERE id=? AND chat_id=? AND status='OPEN' AND source='bybit'")
+        .bind(row.id, String(chatId)).run();
+      removed++;
+    }
+  }
+  return { opened, removed, live: liveKeys.size };
 }
 
 async function importBybitClosed(env, chatId) {
@@ -446,8 +463,8 @@ async function syncBybit(env, chatId, notify = true) {
     if (!(await getBybitConnection(env, chatId))) return { imported:0, opened:0 };
     const open = await syncBybitOpenPositions(env, chatId);
     const r = await importBybitClosed(env, chatId);
-    if (notify && (r.imported > 0 || open.opened > 0)) await sendMessage(env, chatId, `🔗 <b>Bybit синхронизация</b>\n\nОткрыто новых позиций: <b>${open.opened}</b>\nЗакрыто/импортировано сделок: <b>${r.imported}</b>.\nP/L и комиссии берутся из данных Bybit.`, diaryKeyboard());
-    return { ...r, opened: open.opened };
+    if (notify && (r.imported > 0 || open.opened > 0 || open.removed > 0)) await sendMessage(env, chatId, `🔗 <b>Bybit синхронизация</b>\n\nРеальных открытых позиций на Bybit: <b>${open.live}</b>\nДобавлено новых позиций: <b>${open.opened}</b>\nУдалено фантомных открытых записей: <b>${open.removed}</b>\nЗакрыто/импортировано сделок: <b>${r.imported}</b>.\nP/L и комиссии берутся из данных Bybit.`, diaryKeyboard());
+    return { ...r, opened: open.opened, removed: open.removed, live: open.live };
   } catch (e) {
     await ensureBybit(env).catch(()=>{});
     await env.DB.prepare(`INSERT INTO bybit_sync(chat_id,last_ms,connected_at,last_error) VALUES(?,?,?,?) ON CONFLICT(chat_id) DO UPDATE SET last_error=excluded.last_error`)
@@ -1317,7 +1334,7 @@ async function handleCallback(env, query) {
   if (data === "diary:bybit:sync") {
     try {
       const r = await syncBybit(env, chatId, false);
-      return editMessage(env, chatId, messageId, `<b>🔗 Bybit синхронизация</b>\n\n🟢 Готово.\nНовых закрытых сделок: <b>${r.imported}</b>\nНовых открытых позиций: <b>${r.opened}</b>`, bybitStatusKeyboard(true));
+      return editMessage(env, chatId, messageId, `<b>🔗 Bybit синхронизация</b>\n\n🟢 Готово.\nРеальных открытых позиций на Bybit: <b>${r.live ?? "—"}</b>\nНовых открытых позиций: <b>${r.opened}</b>\nУдалено фантомных записей: <b>${r.removed ?? 0}</b>\nНовых закрытых сделок: <b>${r.imported}</b>`, bybitStatusKeyboard(true));
     } catch (e) {
       return editMessage(env, chatId, messageId, `<b>🔗 Bybit</b>\n\n🔴 Синхронизация не выполнена.\n<code>${String(e.message || e).slice(0,400)}</code>`, bybitStatusKeyboard(true));
     }
