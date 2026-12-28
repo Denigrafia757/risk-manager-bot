@@ -228,7 +228,7 @@ async function addDiaryTrade(env, chatId, state) {
   const openedAt = state.openedAt || new Date().toISOString();
   const closedAt = new Date().toISOString();
   const balanceBefore = await diaryBalanceBefore(env, chatId);
-  const positionPct = balanceBefore && balanceBefore > 0 ? (volume / balanceBefore) * 100 : null;
+  const positionPct = balanceBefore && balanceBefore > 0 ? (margin / balanceBefore) * 100 : null;
   const riskWarning = positionPct != null && positionPct > 10 ? 1 : 0;
   await env.DB.prepare(`INSERT INTO trades(chat_id,created_at,symbol,direction,entry,exit,leverage,pnl,fee,comment,volume,stop_pct,gross_pnl,margin,source,status,opened_at,closed_at,position_pct,risk_warning) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .bind(String(chatId), closedAt, state.symbol.toUpperCase(), state.direction, entry, exit, leverage, netPnl, fee,
@@ -378,17 +378,18 @@ async function syncBybitOpenPositions(env, chatId) {
     const leverage = Number(x.leverage || 0) || null;
     const volume = Number(x.positionValue || 0) || (entry * size);
     const stopPct = Number(x.stopLoss || 0) && entry ? Math.abs((Number(x.stopLoss) - entry) / entry * 100) : null;
+    const margin = leverage ? volume / leverage : null;
+    const balanceBefore = await diaryBalanceBefore(env, chatId);
+    const positionPct = balanceBefore && balanceBefore > 0 && margin != null ? (margin / balanceBefore) * 100 : null;
+    const riskWarning = positionPct != null && positionPct > 10 ? 1 : 0;
     const existing = await env.DB.prepare("SELECT id FROM trades WHERE chat_id=? AND bybit_position_key=? AND status='OPEN' ORDER BY id DESC LIMIT 1").bind(String(chatId), key).first().catch(()=>null);
     if (existing?.id) {
-      await env.DB.prepare("UPDATE trades SET entry=?,exit=?,leverage=?,volume=?,stop_pct=?,margin=? WHERE id=?")
-        .bind(entry, entry, leverage, volume, stopPct, leverage ? volume/leverage : null, existing.id).run();
+      await env.DB.prepare("UPDATE trades SET entry=?,exit=?,leverage=?,volume=?,stop_pct=?,margin=?,position_pct=?,risk_warning=? WHERE id=?")
+        .bind(entry, entry, leverage, volume, stopPct, margin, positionPct, riskWarning, existing.id).run();
     } else {
       const openedAt = new Date(Number(x.createdTime || Date.now())).toISOString();
-      const balanceBefore = await diaryBalanceBefore(env, chatId);
-      const positionPct = balanceBefore && balanceBefore > 0 ? (volume / balanceBefore) * 100 : null;
-      const riskWarning = positionPct != null && positionPct > 10 ? 1 : 0;
       await env.DB.prepare(`INSERT INTO trades(chat_id,created_at,symbol,direction,entry,exit,leverage,pnl,fee,comment,volume,stop_pct,gross_pnl,margin,source,status,bybit_position_key,opened_at,position_pct,risk_warning) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .bind(String(chatId), openedAt, symbol, direction, entry, entry, leverage, 0, 0, "Открыто из Bybit", volume, stopPct, 0, leverage ? volume/leverage : null, "bybit", "OPEN", key, openedAt, positionPct, riskWarning).run();
+        .bind(String(chatId), openedAt, symbol, direction, entry, entry, leverage, 0, 0, "Открыто из Bybit", volume, stopPct, 0, margin, "bybit", "OPEN", key, openedAt, positionPct, riskWarning).run();
       opened++;
     }
   }
@@ -427,7 +428,7 @@ async function importBybitClosed(env, chatId) {
       const closedAt = new Date(updated || Date.now()).toISOString();
       const openedAt = x.createdTime ? new Date(Number(x.createdTime)).toISOString() : closedAt;
       const balanceBefore = await diaryBalanceBefore(env, chatId);
-      const positionPct = balanceBefore && balanceBefore > 0 ? (volume / balanceBefore) * 100 : null;
+      const positionPct = balanceBefore && balanceBefore > 0 && margin != null ? (margin / balanceBefore) * 100 : null;
       const riskWarning = positionPct != null && positionPct > 10 ? 1 : 0;
       await env.DB.prepare(`INSERT INTO trades(chat_id,created_at,symbol,direction,entry,exit,leverage,pnl,fee,comment,volume,stop_pct,gross_pnl,margin,source,bybit_order_id,bybit_updated_ms,status,bybit_position_key,opened_at,closed_at,position_pct,risk_warning) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
         .bind(String(chatId), closedAt, String(x.symbol || "").toUpperCase(), direction, entry, exit, leverage, pnl, fee, "Импортировано из Bybit", volume, null, gross, margin, "bybit", String(x.orderId), updated, "CLOSED", positionKey, openedAt, closedAt, positionPct, riskWarning).run();
@@ -727,15 +728,15 @@ function diaryRowsText(rows, page, total) {
     const opened = x.opened_at || x.created_at;
     const closed = x.closed_at;
     const duration = opened && closed ? formatDuration(new Date(closed).getTime()-new Date(opened).getTime()) : (String(x.status||"").toUpperCase()==="OPEN" ? "позиция открыта" : "—");
-    const risk = Number(x.risk_warning)===1 ? `\n⚠️ <b>ПОВЫШЕННЫЙ РИСК:</b> объём ${Number(x.position_pct||0).toFixed(1)}% от баланса (порог 10%)` : "";
+    const risk = Number(x.risk_warning)===1 ? `\n⚠️ <b>ПОВЫШЕННЫЙ РИСК:</b> маржа ${Number(x.position_pct||0).toFixed(1)}% от баланса (порог 10%)` : "";
     const comment = x.comment && !["Открыто из Bybit","Закрыто через Bybit","Импортировано из Bybit"].includes(x.comment) ? `\n📝 Причина/комментарий: ${htmlEscape(x.comment)}` : "\n📝 Причина/комментарий: —";
     lines.push(
       `<b>№${x.id} ${icon} ${htmlEscape(x.symbol)} ${x.direction}</b>`,
       `🕐 Открытие: ${formatTradeTime(opened)}`,
       `🕐 Закрытие: ${closed ? formatTradeTime(closed) : "⏳ позиция открыта"}`,
       `⏱ Удержание: <b>${duration}</b>`,
-      `📦 Объём позиции: <b>${x.volume!=null?money(x.volume):"—"}</b>${x.position_pct!=null?` (${Number(x.position_pct).toFixed(1)}% от баланса)`:""}`,
-      `💰 Маржа в сделке: <b>${x.margin!=null?money(x.margin):"—"}</b>`,
+      `📦 Объём позиции: <b>${x.volume!=null?money(x.volume):"—"}</b>`,
+      `💰 Маржа в сделке: <b>${x.margin!=null?money(x.margin):"—"}</b>${x.position_pct!=null?` (${Number(x.position_pct).toFixed(1)}% от баланса)`:""}`,
       `💵 Вход: ${x.entry} → выход: ${x.exit}`,
       `🔧 Плечо: ${x.leverage??"—"}x | Стоп: ${x.stop_pct!=null?x.stop_pct+"%":"—"}`,
       `💸 Комиссия Bybit: ${money(x.fee)}`,
@@ -1261,7 +1262,7 @@ async function handleCallback(env, query) {
     const sign = v >= 0 ? "+" : "-";
     const holding = r.opened_at && r.closed_at ? formatDuration(new Date(r.closed_at).getTime()-new Date(r.opened_at).getTime()) : (r.status === "OPEN" ? "позиция открыта" : "—");
     const comment = r.comment && !["Открыто из Bybit","Закрыто через Bybit","Импортировано из Bybit"].includes(r.comment) ? r.comment : "—";
-    const warning = Number(r.risk_warning)===1 ? `\n⚠️ Риск: ${Number(r.position_pct||0).toFixed(1)}% от баланса` : "";
+    const warning = Number(r.risk_warning)===1 ? `\n⚠️ Риск по марже: ${Number(r.position_pct||0).toFixed(1)}% от баланса` : "";
     const text = `Сделка №${r.id} ${r.symbol} ${r.direction}\n📦 Объём: $${Number(r.volume||0).toFixed(2)}\n💰 Маржа: ${r.margin != null ? "$" + Number(r.margin).toFixed(2) : "—"}\n🔧 Плечо: ${r.leverage != null ? Number(r.leverage).toString() : "—"}x\n⏱ Удержание: ${holding}\nP/L: ${sign}$${Math.abs(v).toFixed(2)}\nБаланс после: $${after.toFixed(2)}\n📝 ${comment}${warning}`;
     return tg(env, "answerCallbackQuery", { callback_query_id: query.id, text: text.slice(0, 195), show_alert: true });
   }
@@ -1662,7 +1663,7 @@ async function handleMessage(env, message) {
       await deleteDiaryState(env,chatId);
       const sign=result.netPnl>=0?"+":"-";
       const stopPrice=diaryState.direction==="LONG" ? diaryState.entry*(1-diaryState.stopPct/100) : diaryState.entry*(1+diaryState.stopPct/100);
-      const riskLine = result.riskWarning ? `⚠️ <b>ПОВЫШЕННЫЙ РИСК:</b> объём ${result.positionPct.toFixed(1)}% от баланса. Порог: 10%.` : `🟢 Объём ${result.positionPct!=null?result.positionPct.toFixed(1)+"% от баланса":"—"} — ниже порога 10%.`;
+      const riskLine = result.riskWarning ? `⚠️ <b>ПОВЫШЕННЫЙ РИСК:</b> маржа ${result.positionPct.toFixed(1)}% от баланса. Порог: 10%.` : `🟢 Маржа ${result.positionPct!=null?result.positionPct.toFixed(1)+"% от баланса":"—"} — ниже порога 10%.`;
       return sendMessage(env,chatId,["<b>✅ Сделка сохранена</b>","",`🪙 Токен: <b>${htmlEscape(diaryState.symbol.toUpperCase())}</b>`,`📦 Объём: <b>${money(diaryState.volume)}</b>`,`💵 Валовый P/L: <b>${result.grossPnl>=0?"+":"-"}${money(Math.abs(result.grossPnl))}</b>`,`💸 Комиссия Bybit: <b>${money(result.fee)}</b>`,`💰 Чистый P/L: <b>${sign}${money(Math.abs(result.netPnl))}</b>`,`🔧 Маржа: <b>${money(result.margin)}</b>`,`🛑 Стоп ${diaryState.stopPct}% → ориентир ${money(stopPrice)}`,`⏱ Удержание: <b>${formatDuration(new Date(result.closedAt).getTime()-new Date(result.openedAt).getTime())}</b>`,riskLine].join("\n"),diaryKeyboard());
     }
   }
